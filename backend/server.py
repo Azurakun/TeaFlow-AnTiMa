@@ -207,15 +207,70 @@ def get_system_prompt(interface_lang: str, target_lang: str, scenario: str, cust
     
     return formatted_prompt
 
-def get_initial_message(interface_lang: str, target_lang: str, scenario: str) -> str:
-    """Get initial AI message to start the conversation"""
-    scenario_config = SCENARIOS.get(scenario, {}).get(interface_lang, {})
-    if not scenario_config:
-        # Fallback to English if interface language not found
-        scenario_config = SCENARIOS.get(scenario, {}).get("english", {})
-    
-    initial_msg = scenario_config.get("initial_message", "Hello! I'm ready to help you practice {target_language}!")
-    return initial_msg.format(target_language=LANGUAGES["target_languages"].get(target_lang, target_lang))
+async def get_dynamic_initial_message(interface_lang: str, target_lang: str, scenario: str, custom_scenario: str = None) -> str:
+    """Generate dynamic AI greeting based on scenario and target language"""
+    try:
+        # Create a context for the AI to generate appropriate greeting
+        scenario_info = SCENARIOS.get(scenario, {}).get(interface_lang, {})
+        if not scenario_info:
+            scenario_info = SCENARIOS.get(scenario, {}).get("english", {})
+        
+        target_language_name = LANGUAGES["target_languages"].get(target_lang, target_lang)
+        
+        # Create greeting generation prompt
+        if scenario == "custom" and custom_scenario:
+            greeting_prompt = f"""Generate a warm, encouraging greeting message for a language learner who wants to practice {target_language_name}. 
+            The user wants to focus on this specific scenario: {custom_scenario}
+            
+            Requirements:
+            - Write the greeting entirely in {target_language_name}
+            - Be welcoming and enthusiastic about helping with their specific scenario
+            - Mention the specific scenario they chose: {custom_scenario}
+            - Ask what specific aspect they'd like to practice
+            - Keep it conversational and encouraging
+            - Maximum 2-3 sentences
+            
+            Generate only the greeting message, nothing else."""
+        else:
+            scenario_title = scenario_info.get("title", scenario)
+            scenario_description = scenario_info.get("description", "general conversation practice")
+            
+            greeting_prompt = f"""Generate a warm, encouraging greeting message for a language learner who wants to practice {target_language_name}. 
+            They chose the "{scenario_title}" scenario which focuses on: {scenario_description}
+            
+            Requirements:
+            - Write the greeting entirely in {target_language_name}
+            - Be welcoming and enthusiastic about the {scenario_title} scenario
+            - Reference the specific type of conversations they'll practice ({scenario_description})
+            - Ask what they'd like to start with or practice first
+            - Keep it conversational and encouraging  
+            - Maximum 2-3 sentences
+            
+            Generate only the greeting message, nothing else."""
+        
+        # Generate greeting using Gemini
+        if not GEMINI_API_KEY:
+            raise Exception("Gemini API key not configured")
+            
+        chat = LlmChat(
+            api_key=GEMINI_API_KEY,
+            system_message="You are a helpful assistant that generates personalized language learning greetings."
+        ).with_model("gemini", "gemini-2.5-pro-preview-05-06")
+        
+        user_message = UserMessage(text=greeting_prompt)
+        response = await chat.send_message(user_message)
+        
+        if response and response.strip():
+            return response.strip()
+        else:
+            # Fallback to static message if AI generation fails
+            return f"Hello! I'm excited to help you practice {target_language_name}. What would you like to talk about?"
+            
+    except Exception as e:
+        print(f"Error generating dynamic greeting: {e}")
+        # Fallback to static message
+        target_language_name = LANGUAGES["target_languages"].get(target_lang, target_lang)
+        return f"Hello! I'm ready to help you practice {target_language_name}!"
 
 # Helper functions
 def prepare_for_mongo(data: dict) -> dict:
@@ -268,10 +323,11 @@ async def create_new_session(request: NewSessionRequest):
         await db.sessions.insert_one(session_dict)
         
         # Get initial AI message
-        initial_message = get_initial_message(
+        initial_message = await get_dynamic_initial_message(
             request.interface_language,
             request.target_language, 
-            request.scenario
+            request.scenario,
+            request.custom_scenario
         )
         
         # Create initial AI message

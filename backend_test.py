@@ -13,7 +13,7 @@ import sys
 import os
 
 # Backend URL from frontend .env
-BACKEND_URL = "https://speakflow-21.preview.emergentagent.com/api"
+BACKEND_URL = "https://clone-explore.preview.emergentagent.com/api"
 
 class TeaFlowTester:
     def __init__(self):

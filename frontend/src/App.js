@@ -18,19 +18,21 @@ function App() {
   const [isLoading, setIsLoading] = useState(false);
   const [isVoiceMode, setIsVoiceMode] = useState(true);  // Default to voice mode
   const [isListening, setIsListening] = useState(false);
+  const [isThinking, setIsThinking] = useState(false);
+  const [silenceTimer, setSilenceTimer] = useState(null);
   
   // Refs
   const messagesEndRef = useRef(null);
   const recognitionRef = useRef(null);
   const synthesisRef = useRef(null);
 
-  // Initialize speech recognition
+  // Initialize speech recognition with silence detection
   useEffect(() => {
     if ('webkitSpeechRecognition' in window || 'SpeechRecognition' in window) {
       const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
       recognitionRef.current = new SpeechRecognition();
-      recognitionRef.current.continuous = false;
-      recognitionRef.current.interimResults = false;
+      recognitionRef.current.continuous = true;
+      recognitionRef.current.interimResults = true;
       
       // Set language based on target language for local alphabet support
       const updateRecognitionLanguage = () => {
@@ -47,17 +49,61 @@ function App() {
       updateRecognitionLanguage();
       
       recognitionRef.current.onresult = (event) => {
-        const transcript = event.results[0][0].transcript;
-        setInputMessage(transcript);
-        setIsListening(false);
+        let finalTranscript = '';
+        let interimTranscript = '';
+
+        for (let i = event.resultIndex; i < event.results.length; i++) {
+          const transcript = event.results[i][0].transcript;
+          if (event.results[i].isFinal) {
+            finalTranscript += transcript;
+          } else {
+            interimTranscript += transcript;
+          }
+        }
+
+        // Update input with interim results for visual feedback
+        if (interimTranscript) {
+          setInputMessage(interimTranscript);
+          
+          // Clear existing silence timer
+          if (silenceTimer) {
+            clearTimeout(silenceTimer);
+          }
+          
+          // Set new silence timer - auto-stop after 2 seconds of silence
+          const newTimer = setTimeout(() => {
+            if (recognitionRef.current && isListening) {
+              recognitionRef.current.stop();
+            }
+          }, 2000);
+          setSilenceTimer(newTimer);
+        }
+
+        // Process final transcript
+        if (finalTranscript.trim()) {
+          setInputMessage(finalTranscript);
+          if (recognitionRef.current && isListening) {
+            recognitionRef.current.stop();
+          }
+          // Auto-send voice message
+          sendMessage(finalTranscript);
+        }
       };
       
       recognitionRef.current.onerror = () => {
         setIsListening(false);
+        if (silenceTimer) {
+          clearTimeout(silenceTimer);
+          setSilenceTimer(null);
+        }
       };
       
       recognitionRef.current.onend = () => {
         setIsListening(false);
+        if (silenceTimer) {
+          clearTimeout(silenceTimer);
+          setSilenceTimer(null);
+        }
       };
     }
 
@@ -71,8 +117,11 @@ function App() {
       if (synthesisRef.current) {
         synthesisRef.current.cancel();
       }
+      if (silenceTimer) {
+        clearTimeout(silenceTimer);
+      }
     };
-  }, [selectedTargetLanguage]);
+  }, [selectedTargetLanguage, isListening, silenceTimer]);
 
   // Load languages and scenarios on mount
   useEffect(() => {
@@ -126,7 +175,7 @@ function App() {
       const data = await response.json();
       setCurrentSession(data.session);
       
-      // Set initial AI message
+      // Use the AI-generated contextual greeting from backend
       const initialMsg = {
         ...data.initial_message,
         isUser: false,
@@ -135,21 +184,7 @@ function App() {
       
       // Auto-play initial message if in voice mode
       if (isVoiceMode && synthesisRef.current) {
-        const utterance = new SpeechSynthesisUtterance(data.initial_message.ai_response);
-        
-        // Set language-specific voice for TTS
-        const voices = synthesisRef.current.getVoices();
-        const targetVoice = voices.find(voice => {
-          if (selectedTargetLanguage === 'japanese') return voice.lang.includes('ja');
-          if (selectedTargetLanguage === 'thai') return voice.lang.includes('th');
-          if (selectedTargetLanguage === 'mandarin') return voice.lang.includes('zh');
-          if (selectedTargetLanguage === 'bahasa') return voice.lang.includes('id');
-          return voice.lang.includes('en');
-        });
-        
-        if (targetVoice) utterance.voice = targetVoice;
-        utterance.rate = 0.8;
-        synthesisRef.current.speak(utterance);
+        speakText(data.initial_message.ai_response);
       }
       
       setCurrentPage('chat');
@@ -161,20 +196,44 @@ function App() {
     }
   };
 
-  const sendMessage = async (message) => {
+  const speakText = (text) => {
+    if (synthesisRef.current) {
+      const utterance = new SpeechSynthesisUtterance(text);
+      
+      // Set language-specific voice for TTS
+      const voices = synthesisRef.current.getVoices();
+      const targetVoice = voices.find(voice => {
+        if (selectedTargetLanguage === 'japanese') return voice.lang.includes('ja');
+        if (selectedTargetLanguage === 'thai') return voice.lang.includes('th');
+        if (selectedTargetLanguage === 'mandarin') return voice.lang.includes('zh');
+        if (selectedTargetLanguage === 'bahasa') return voice.lang.includes('id');
+        return voice.lang.includes('en');
+      });
+      
+      if (targetVoice) utterance.voice = targetVoice;
+      utterance.rate = 0.8;
+      synthesisRef.current.speak(utterance);
+    }
+  };
+
+  const sendMessage = async (message, isRegenerate = false, originalMessageIndex = null) => {
     if (!message.trim() || !currentSession) return;
 
-    const userMessage = {
-      id: Date.now().toString(),
-      user_message: message,
-      ai_response: '',
-      timestamp: new Date().toISOString(),
-      isUser: true,
-    };
+    if (!isRegenerate) {
+      const userMessage = {
+        id: Date.now().toString(),
+        user_message: message,
+        ai_response: '',
+        timestamp: new Date().toISOString(),
+        isUser: true,
+      };
 
-    setMessages(prev => [...prev, userMessage]);
+      setMessages(prev => [...prev, userMessage]);
+    }
+    
     setInputMessage('');
     setIsLoading(true);
+    setIsThinking(true);
 
     try {
       const response = await fetch(`${BACKEND_URL}/api/chat`, {
@@ -200,51 +259,61 @@ function App() {
         isUser: false,
       };
 
-      setMessages(prev => [...prev.slice(0, -1), userMessage, aiMessage]);
-
-      // Auto-play TTS for AI response (always, not just in voice mode)
-      if (synthesisRef.current) {
-        const utterance = new SpeechSynthesisUtterance(data.message.ai_response);
-        
-        // Set language-specific voice for TTS
-        const voices = synthesisRef.current.getVoices();
-        const targetVoice = voices.find(voice => {
-          if (selectedTargetLanguage === 'japanese') return voice.lang.includes('ja');
-          if (selectedTargetLanguage === 'thai') return voice.lang.includes('th');
-          if (selectedTargetLanguage === 'mandarin') return voice.lang.includes('zh');
-          if (selectedTargetLanguage === 'bahasa') return voice.lang.includes('id');
-          return voice.lang.includes('en');
+      if (isRegenerate && originalMessageIndex !== null) {
+        // Replace the AI message at the specific index
+        setMessages(prev => {
+          const newMessages = [...prev];
+          newMessages[originalMessageIndex] = aiMessage;
+          return newMessages;
         });
-        
-        if (targetVoice) utterance.voice = targetVoice;
-        utterance.rate = 0.8;
-        synthesisRef.current.speak(utterance);
+      } else {
+        setMessages(prev => [...prev.slice(0, -1), prev[prev.length - 1], aiMessage]);
       }
+
+      // Auto-play TTS for AI response
+      speakText(data.message.ai_response);
     } catch (error) {
       console.error('Failed to send message:', error);
-      setMessages(prev => prev.slice(0, -1)); // Remove the temporary user message
+      if (!isRegenerate) {
+        setMessages(prev => prev.slice(0, -1)); // Remove the temporary user message
+      }
       alert('Failed to send message. Please try again.');
     } finally {
       setIsLoading(false);
+      setIsThinking(false);
     }
   };
 
-  const startListening = () => {
-    if (recognitionRef.current && !isListening) {
-      setIsListening(true);
-      recognitionRef.current.start();
-    }
+  const regenerateResponse = (messageIndex, userMessage) => {
+    sendMessage(userMessage, true, messageIndex);
   };
 
-  const stopListening = () => {
-    if (recognitionRef.current && isListening) {
-      recognitionRef.current.stop();
+  const toggleVoiceRecording = () => {
+    if (isListening) {
+      // Stop recording
+      if (recognitionRef.current) {
+        recognitionRef.current.stop();
+      }
+      setIsListening(false);
+      if (silenceTimer) {
+        clearTimeout(silenceTimer);
+        setSilenceTimer(null);
+      }
+    } else {
+      // Start recording
+      if (recognitionRef.current && !isLoading && !isThinking) {
+        setInputMessage('');
+        setIsListening(true);
+        recognitionRef.current.start();
+      }
     }
   };
 
   const handleSubmit = (e) => {
     e.preventDefault();
-    sendMessage(inputMessage);
+    if (!isVoiceMode) {
+      sendMessage(inputMessage);
+    }
   };
 
   const getScenarioInfo = (scenario) => {
@@ -269,7 +338,12 @@ function App() {
         typePlaceholder: "Type your message...",
         send: "Send",
         you: "You",
-        ai: "AI Tutor"
+        ai: "AI Tutor",
+        thinking: "AI is thinking...",
+        regenerate: "Regenerate",
+        clickToSpeak: "Click to speak",
+        clickToStop: "Click to stop",
+        release: "Release to send"
       },
       bahasa: {
         welcome: "Selamat Datang di TeaFlow",
@@ -287,7 +361,12 @@ function App() {
         typePlaceholder: "Ketik pesan Anda...",
         send: "Kirim",
         you: "Anda",
-        ai: "Tutor AI"
+        ai: "Tutor AI",
+        thinking: "AI sedang berpikir...",
+        regenerate: "Buat Ulang",
+        clickToSpeak: "Klik untuk berbicara",
+        clickToStop: "Klik untuk berhenti",
+        release: "Lepas untuk kirim"
       },
       thai: {
         welcome: "ยินดีต้อนรับสู่ TeaFlow",
@@ -305,7 +384,12 @@ function App() {
         typePlaceholder: "พิมพ์ข้อความของคุณ...",
         send: "ส่ง",
         you: "คุณ",
-        ai: "ครู AI"
+        ai: "ครู AI",
+        thinking: "AI กำลังคิด...",
+        regenerate: "สร้างใหม่",
+        clickToSpeak: "คลิกเพื่อพูด",
+        clickToStop: "คลิกเพื่อหยุด",
+        release: "ปล่อยเพื่อส่ง"
       }
     };
     
@@ -314,28 +398,30 @@ function App() {
 
   // Home page component
   const HomePage = () => (
-    <div className="min-h-screen bg-gradient-to-br from-blue-50 via-indigo-50 to-purple-50">
-      <div className="container mx-auto px-4 py-12">
-        <div className="text-center mb-12">
-          <h1 className="text-5xl font-bold text-gray-800 mb-4">
+    <div className="home-container">
+      <div className="home-content">
+        {/* Header */}
+        <div className="header-section">
+          <h1 className="main-title">
             {getTranslatedText('welcome', 'Welcome to TeaFlow')}
           </h1>
-          <p className="text-xl text-gray-600">
+          <p className="subtitle">
             {getTranslatedText('subtitle', 'Part of AnTiMa - Learn Languages Through AI Conversations')}
           </p>
         </div>
 
-        <div className="max-w-2xl mx-auto bg-white rounded-2xl shadow-xl p-8">
-          <div className="space-y-6">
+        {/* Main Form */}
+        <div className="form-container">
+          <div className="form-content">
             {/* Interface Language Selection */}
-            <div>
-              <label className="block text-lg font-semibold text-gray-700 mb-3">
+            <div className="form-group">
+              <label className="form-label">
                 {getTranslatedText('interfaceLanguage', 'Interface Language')}
               </label>
               <select
                 value={selectedInterfaceLanguage}
                 onChange={(e) => setSelectedInterfaceLanguage(e.target.value)}
-                className="w-full p-4 border border-gray-300 rounded-lg focus:ring-2 focus:ring-indigo-500 focus:border-transparent text-lg"
+                className="form-select"
               >
                 {Object.entries(languages.interface_languages).map(([key, label]) => (
                   <option key={key} value={key}>{label}</option>
@@ -344,14 +430,14 @@ function App() {
             </div>
 
             {/* Target Language Selection */}
-            <div>
-              <label className="block text-lg font-semibold text-gray-700 mb-3">
+            <div className="form-group">
+              <label className="form-label">
                 {getTranslatedText('targetLanguage', 'Language to Learn')}
               </label>
               <select
                 value={selectedTargetLanguage}
                 onChange={(e) => setSelectedTargetLanguage(e.target.value)}
-                className="w-full p-4 border border-gray-300 rounded-lg focus:ring-2 focus:ring-indigo-500 focus:border-transparent text-lg"
+                className="form-select"
               >
                 {Object.entries(languages.target_languages).map(([key, label]) => (
                   <option key={key} value={key}>{label}</option>
@@ -360,26 +446,26 @@ function App() {
             </div>
 
             {/* Scenario Selection */}
-            <div>
-              <label className="block text-lg font-semibold text-gray-700 mb-3">
+            <div className="form-group">
+              <label className="form-label">
                 {getTranslatedText('scenario', 'Learning Scenario')}
               </label>
-              <div className="space-y-3">
+              <div className="scenarios-list">
                 {Object.entries(scenarios).map(([key, scenario]) => {
                   const scenarioInfo = getScenarioInfo(key);
                   return (
-                    <label key={key} className="flex items-center p-4 border border-gray-200 rounded-lg hover:bg-gray-50 cursor-pointer">
+                    <label key={key} className="scenario-option">
                       <input
                         type="radio"
                         name="scenario"
                         value={key}
                         checked={selectedScenario === key}
                         onChange={(e) => setSelectedScenario(e.target.value)}
-                        className="mr-4 h-5 w-5 text-indigo-600"
+                        className="scenario-radio"
                       />
-                      <div>
-                        <div className="font-semibold text-gray-800">{scenarioInfo.title}</div>
-                        <div className="text-gray-600 text-sm">{scenarioInfo.description}</div>
+                      <div className="scenario-content">
+                        <div className="scenario-title">{scenarioInfo.title}</div>
+                        <div className="scenario-description">{scenarioInfo.description}</div>
                       </div>
                     </label>
                   );
@@ -388,15 +474,15 @@ function App() {
               
               {/* Custom Scenario Input */}
               {selectedScenario === 'custom' && (
-                <div className="mt-4">
-                  <label className="block text-lg font-semibold text-gray-700 mb-2">
+                <div className="custom-scenario">
+                  <label className="form-label">
                     {getTranslatedText('customScenario', 'Custom Scenario Description')}
                   </label>
                   <textarea
                     value={customScenario}
                     onChange={(e) => setCustomScenario(e.target.value)}
                     placeholder={getTranslatedText('customScenarioPlaceholder', "Describe your specific learning scenario...")}
-                    className="w-full p-3 border border-gray-300 rounded-lg focus:ring-2 focus:ring-indigo-500 focus:border-transparent resize-none"
+                    className="form-textarea"
                     rows={3}
                     required={selectedScenario === 'custom'}
                   />
@@ -404,12 +490,20 @@ function App() {
               )}
             </div>
 
+            {/* Start Button */}
             <button
               onClick={createNewSession}
               disabled={isLoading || (selectedScenario === 'custom' && !customScenario.trim())}
-              className="w-full bg-indigo-600 hover:bg-indigo-700 text-white font-semibold py-4 px-6 rounded-lg transition duration-200 text-lg disabled:opacity-50"
+              className="start-button"
             >
-              {isLoading ? '...' : getTranslatedText('startLearning', 'Start Learning')}
+              {isLoading ? (
+                <div className="loading-content">
+                  <div className="loading-spinner"></div>
+                  Loading...
+                </div>
+              ) : (
+                getTranslatedText('startLearning', 'Start Learning')
+              )}
             </button>
           </div>
         </div>
@@ -419,33 +513,29 @@ function App() {
 
   // Chat page component
   const ChatPage = () => (
-    <div className="flex flex-col h-screen bg-gray-50">
+    <div className="chat-container">
       {/* Header */}
-      <div className="bg-white shadow-sm border-b px-6 py-4">
-        <div className="flex items-center justify-between">
-          <div className="flex items-center space-x-4">
-            <button
-              onClick={() => setCurrentPage('home')}
-              className="text-gray-600 hover:text-gray-800 font-medium"
-            >
+      <div className="chat-header">
+        <div className="chat-header-content">
+          <div className="chat-nav">
+            <button onClick={() => setCurrentPage('home')} className="back-button">
               ← {getTranslatedText('backToHome', 'Back to Home')}
             </button>
-            <div className="text-lg font-semibold text-gray-800">
-              {languages.target_languages[selectedTargetLanguage]} • {
-                selectedScenario === 'custom' 
+            <div className="chat-info">
+              <span className="language-info">{languages.target_languages[selectedTargetLanguage]}</span>
+              <span className="separator"> • </span>
+              <span className="scenario-info">
+                {selectedScenario === 'custom' 
                   ? `${getScenarioInfo(selectedScenario).title}: ${customScenario.substring(0, 30)}${customScenario.length > 30 ? '...' : ''}`
                   : getScenarioInfo(selectedScenario).title
-              }
+                }
+              </span>
             </div>
           </div>
-          <div className="flex items-center space-x-4">
+          <div>
             <button
               onClick={() => setIsVoiceMode(!isVoiceMode)}
-              className={`px-4 py-2 rounded-lg font-medium transition duration-200 ${
-                isVoiceMode
-                  ? 'bg-green-100 text-green-800 border border-green-300'
-                  : 'bg-gray-100 text-gray-600 border border-gray-300'
-              }`}
+              className={`mode-button ${isVoiceMode ? 'voice-mode' : 'text-mode'}`}
             >
               {isVoiceMode ? '🎤 ' + getTranslatedText('voiceMode', 'Voice Mode') : '💬 ' + getTranslatedText('textMode', 'Text Mode')}
             </button>
@@ -454,68 +544,113 @@ function App() {
       </div>
 
       {/* Messages */}
-      <div className="flex-1 overflow-y-auto px-6 py-4">
-        <div className="max-w-4xl mx-auto space-y-4">
+      <div className="messages-container">
+        <div className="messages-content">
           {messages.map((message, index) => (
-            <div key={index} className={`flex ${message.isUser ? 'justify-end' : 'justify-start'}`}>
-              <div className={`max-w-xs lg:max-w-md px-4 py-3 rounded-lg ${
-                message.isUser
-                  ? 'bg-indigo-600 text-white'
-                  : 'bg-white text-gray-800 shadow-sm border border-gray-200'
-              }`}>
-                <div className="text-sm font-medium mb-1">
+            <div key={index} className={`message-wrapper ${message.isUser ? 'user-message' : 'ai-message'}`}>
+              <div className={`message ${message.isUser ? 'user' : 'ai'}`}>
+                <div className="message-sender">
                   {message.isUser ? getTranslatedText('you', 'You') : getTranslatedText('ai', 'AI Tutor')}
                 </div>
-                <div className="whitespace-pre-wrap">
+                <div className="message-text">
                   {message.isUser ? message.user_message : message.ai_response}
                 </div>
+                {/* Regenerate button for AI messages */}
+                {!message.isUser && (
+                  <button
+                    onClick={() => regenerateResponse(index, messages[index-1]?.user_message)}
+                    disabled={isThinking}
+                    className="regenerate-button"
+                  >
+                    🔄 {getTranslatedText('regenerate', 'Regenerate')}
+                  </button>
+                )}
               </div>
             </div>
           ))}
+          
+          {/* Thinking indicator */}
+          {isThinking && (
+            <div className="message-wrapper ai-message">
+              <div className="message ai">
+                <div className="message-sender">
+                  {getTranslatedText('ai', 'AI Tutor')}
+                </div>
+                <div className="thinking-indicator">
+                  <div className="thinking-dots">
+                    <span></span>
+                    <span></span>
+                    <span></span>
+                  </div>
+                  <span className="thinking-text">{getTranslatedText('thinking', 'AI is thinking...')}</span>
+                </div>
+              </div>
+            </div>
+          )}
+          
           <div ref={messagesEndRef} />
         </div>
       </div>
 
-      {/* Input */}
-      <div className="bg-white border-t px-6 py-4">
-        <div className="max-w-4xl mx-auto">
-          <form onSubmit={handleSubmit} className="flex items-center space-x-4">
-            <div className="flex-1 relative">
+      {/* Input Area - Text Mode */}
+      {!isVoiceMode && (
+        <div className="input-area">
+          <div className="input-content">
+            <form onSubmit={handleSubmit} className="input-form">
               <input
                 type="text"
                 value={inputMessage}
                 onChange={(e) => setInputMessage(e.target.value)}
                 placeholder={getTranslatedText('typePlaceholder', 'Type your message...')}
-                className="w-full px-4 py-3 border border-gray-300 rounded-lg focus:ring-2 focus:ring-indigo-500 focus:border-transparent"
+                className="text-input"
                 disabled={isLoading}
               />
-              {isVoiceMode && (
-                <button
-                  type="button"
-                  onClick={isListening ? stopListening : startListening}
-                  className={`absolute right-3 top-3 p-1 rounded ${
-                    isListening ? 'text-red-600' : 'text-gray-400 hover:text-indigo-600'
-                  }`}
-                >
-                  {isListening ? '🔴' : '🎤'}
-                </button>
+              <button
+                type="submit"
+                disabled={isLoading || !inputMessage.trim()}
+                className="send-button"
+              >
+                {getTranslatedText('send', 'Send')}
+              </button>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Input Area - Voice Mode */}
+      {isVoiceMode && (
+        <div className="voice-input-area">
+          <div className="voice-input-content">
+            <button
+              onClick={toggleVoiceRecording}
+              disabled={isLoading || isThinking}
+              className={`voice-button ${isListening ? 'listening' : ''}`}
+            >
+              {isListening ? '🔴' : '🎤'}
+            </button>
+            <div className="voice-status">
+              {isListening ? (
+                <div className="listening-text">
+                  {getTranslatedText('listening', 'Listening...')}
+                  <div className="voice-instruction-sub">
+                    {getTranslatedText('clickToStop', 'Click to stop')}
+                  </div>
+                </div>
+              ) : (
+                <div className="voice-instruction">
+                  {getTranslatedText('clickToSpeak', 'Click to speak')}
+                </div>
               )}
             </div>
-            <button
-              type="submit"
-              disabled={isLoading || !inputMessage.trim()}
-              className="px-6 py-3 bg-indigo-600 hover:bg-indigo-700 text-white font-medium rounded-lg disabled:opacity-50 disabled:cursor-not-allowed transition duration-200"
-            >
-              {getTranslatedText('send', 'Send')}
-            </button>
-          </form>
-          {isListening && (
-            <div className="text-center mt-2 text-gray-600">
-              {getTranslatedText('listening', 'Listening...')}
-            </div>
-          )}
+            {/* Show interim speech results */}
+            {isListening && inputMessage && (
+              <div className="interim-speech">
+                "{inputMessage}"
+              </div>
+            )}
+          </div>
         </div>
-      </div>
+      )}
     </div>
   );
 
